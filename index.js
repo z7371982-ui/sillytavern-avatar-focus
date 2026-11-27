@@ -5,7 +5,7 @@ import {
 import { extension_settings } from '../../../extensions.js';
 import { adjustmentKey, migratePositions, normalizeCycle, nextCycleImage, chatIdentity, createReplyTracker } from './cycle-core.mjs';
 import { installAllBackup, sameImage } from './all-backup.mjs';
-import { refreshChatResources } from './avatar-refresh.mjs';
+import { refreshChatResources, setAvatarUrlRevision } from './avatar-refresh.mjs';
 
 const MODULE_NAME = 'sillytavern-avatar-focus';
 const AVATAR_SELECTOR = [
@@ -15,6 +15,7 @@ const AVATAR_SELECTOR = [
     '#user_avatar_block .avatar-container img',
     '.avatars_inline img',
 ].join(',');
+const ZOOMED_AVATAR_SELECTOR = '.zoomed_avatar[forChar] .zoomed_avatar_container > img';
 const AVATAR_HIT_REGION_SELECTOR = [
     '.mesAvatarWrapper',
     '.avatar:not(.avatar_collage)',
@@ -717,7 +718,7 @@ function releaseZoomLibrarySource(key) {
 
 async function prepareZoomLibrarySource(key, preferredRecord = null) {
     const activeId = getSettings().libraryActive[key] || '';
-    if (!key.startsWith('persona:') || !activeId) {
+    if (!activeId) {
         releaseZoomLibrarySource(key);
         return null;
     }
@@ -754,6 +755,7 @@ async function prepareZoomLibrarySource(key, preferredRecord = null) {
             applyPositionForKey(key, livePosition);
             if (editorState?.key === key) renderEditorPosition(editorState.draft, false);
         }
+        queueZoomedAvatars(key);
         return source;
     })().catch((error) => {
         console.warn('[Avatar Focus] Could not prepare the full avatar image for zooming:', error);
@@ -772,7 +774,7 @@ function getZoomSource(image) {
     const key = getImageKey(image);
     const activeId = getSettings().libraryActive[key] || '';
     const cached = zoomLibrarySources.get(key);
-    if (key.startsWith('persona:') && activeId) {
+    if (activeId) {
         if (cached?.recordId === activeId) {
             return cached;
         }
@@ -808,6 +810,8 @@ function rememberOriginalPosition(image) {
             originPriority: image.style.getPropertyPriority('transform-origin'),
             clipValue: image.style.getPropertyValue('clip-path'),
             clipPriority: image.style.getPropertyPriority('clip-path'),
+            aspectRatioValue: image.style.getPropertyValue('aspect-ratio'),
+            aspectRatioPriority: image.style.getPropertyPriority('aspect-ratio'),
             fitValue: image.style.getPropertyValue('object-fit'),
             fitPriority: image.style.getPropertyPriority('object-fit'),
             computedFit: getComputedStyle(image).objectFit,
@@ -864,14 +868,6 @@ function setImageSaturation(image, saturation) {
     image.style.setProperty('filter', filter, 'important');
 }
 
-function restoreZoomOutRendering(image, original) {
-    restoreOriginalProperty(image, 'object-fit', original.fitValue, original.fitPriority);
-    restoreOriginalProperty(image, 'background-image', original.backgroundImageValue, original.backgroundImagePriority);
-    restoreOriginalProperty(image, 'background-size', original.backgroundSizeValue, original.backgroundSizePriority);
-    restoreOriginalProperty(image, 'background-position', original.backgroundPositionValue, original.backgroundPositionPriority);
-    restoreOriginalProperty(image, 'background-repeat', original.backgroundRepeatValue, original.backgroundRepeatPriority);
-}
-
 function zoomCssUrl(source) {
     const escaped = String(source)
         .replace(/\\/g, '\\\\')
@@ -880,66 +876,55 @@ function zoomCssUrl(source) {
     return `url("${escaped}")`;
 }
 
-function setZoomOutRendering(image, position, zoom, original) {
-    const source = getZoomSource(image);
-    const boxWidth = image.clientWidth || image.getBoundingClientRect().width;
-    const boxHeight = image.clientHeight || image.getBoundingClientRect().height;
-    if (!source.url || !source.width || !source.height || !boxWidth || !boxHeight) {
-        return false;
-    }
-
-    const coverScale = Math.max(boxWidth / source.width, boxHeight / source.height);
-    const containScale = Math.min(boxWidth / source.width, boxHeight / source.height);
-    const progress = (zoom - MIN_ZOOM) / (DEFAULT_ZOOM - MIN_ZOOM);
-    const renderScale = containScale + (coverScale - containScale) * progress;
-    const renderedWidth = Math.round(source.width * renderScale * 1000) / 1000;
-    const renderedHeight = Math.round(source.height * renderScale * 1000) / 1000;
-    const x = roundPosition(position.x);
-    const y = roundPosition(position.y);
-    const layer = zoomCssUrl(source.url);
-
-    restoreOriginalProperty(image, 'scale', original.scaleValue, original.scalePriority);
-    restoreOriginalProperty(image, 'transform-origin', original.originValue, original.originPriority);
-    restoreOriginalProperty(image, 'clip-path', original.clipValue, original.clipPriority);
-    image.style.setProperty('object-fit', 'none', 'important');
-    image.style.setProperty('object-position', '-100000px -100000px', 'important');
-    image.style.setProperty('background-image', layer, 'important');
-    image.style.setProperty('background-size', `${renderedWidth}px ${renderedHeight}px`, 'important');
-    image.style.setProperty('background-position', `${x}% ${y}%`, 'important');
-    image.style.setProperty('background-repeat', 'no-repeat', 'important');
-    return true;
-}
-
-function setRotatedRendering(image, position, original) {
-    const angle = Math.round(clamp(position.rotation ?? 0, 0, 360)) % 360;
-    if (!angle) return false;
-    const zoom = roundZoom(position.zoom ?? DEFAULT_ZOOM);
-    const source = zoom < DEFAULT_ZOOM ? getZoomSource(image) : {
-        image, url: image.currentSrc || image.src, width: image.naturalWidth, height: image.naturalHeight,
-    };
+function getAvatarRendering(image, zoom, sourceImage = image) {
+    const source = getZoomSource(sourceImage);
     const width = image.clientWidth;
     const height = image.clientHeight;
-    if (!source.image?.complete || !source.width || !source.height || !width || !height) return false;
+    if (!source.url || !source.width || !source.height || !width || !height) return null;
+
+    const contain = Math.min(width / source.width, height / source.height);
+    const cover = Math.max(width / source.width, height / source.height);
+    if (zoom < DEFAULT_ZOOM) {
+        const progress = (zoom - MIN_ZOOM) / (DEFAULT_ZOOM - MIN_ZOOM);
+        const scale = contain + (cover - contain) * progress;
+        return { source, width, height, drawWidth: source.width * scale, drawHeight: source.height * scale };
+    }
+
+    const fit = source.recordId ? 'cover' : originalObjectPositions.get(sourceImage)?.computedFit || getComputedStyle(sourceImage).objectFit;
+    const zoomScale = zoom / DEFAULT_ZOOM;
+    if (fit === 'fill') return { source, width, height, drawWidth: width * zoomScale, drawHeight: height * zoomScale };
+    let scale = cover;
+    if (fit === 'contain') scale = contain;
+    else if (fit === 'none') scale = 1;
+    else if (fit === 'scale-down') scale = Math.min(1, contain);
+    return { source, width, height, drawWidth: source.width * scale * zoomScale, drawHeight: source.height * scale * zoomScale };
+}
+
+function setBackgroundRendering(image, position, original, url, size) {
+    if (!image.matches(ZOOMED_AVATAR_SELECTOR)) {
+        restoreOriginalProperty(image, 'scale', original.scaleValue, original.scalePriority);
+        restoreOriginalProperty(image, 'transform-origin', original.originValue, original.originPriority);
+        restoreOriginalProperty(image, 'clip-path', original.clipValue, original.clipPriority);
+    }
+    image.style.setProperty('object-fit', 'none', 'important');
+    image.style.setProperty('object-position', '-100000px -100000px', 'important');
+    image.style.setProperty('background-image', zoomCssUrl(url), 'important');
+    image.style.setProperty('background-size', size, 'important');
+    image.style.setProperty('background-position', `${roundPosition(position.x)}% ${roundPosition(position.y)}%`, 'important');
+    image.style.setProperty('background-repeat', 'no-repeat', 'important');
+}
+
+function setRotatedRendering(image, position, original, rendering) {
+    const angle = Math.round(clamp(position.rotation ?? 0, 0, 360)) % 360;
+    if (!angle) return false;
+    const { source, width, height, drawWidth, drawHeight } = rendering;
+    if (!source.image?.complete) return false;
     const ratio = Math.min(window.devicePixelRatio || 1, 2, 1024 / Math.max(width, height));
     const x = roundPosition(position.x) / 100;
     const y = roundPosition(position.y) / 100;
-    const key = JSON.stringify([source.url, width, height, ratio, zoom, x, y, angle, original.computedFit]);
+    const key = JSON.stringify([source.url, width, height, ratio, drawWidth, drawHeight, x, y, angle]);
     let url = rotationFrames.get(key);
     if (!url) {
-        const cover = Math.max(width / source.width, height / source.height);
-        const contain = Math.min(width / source.width, height / source.height);
-        let scale = cover;
-        if (zoom < DEFAULT_ZOOM) {
-            scale = contain + (cover - contain) * (zoom - MIN_ZOOM) / (DEFAULT_ZOOM - MIN_ZOOM);
-        } else {
-            if (original.computedFit === 'contain') scale = contain;
-            else if (original.computedFit === 'none') scale = 1;
-            else if (original.computedFit === 'scale-down') scale = Math.min(1, contain);
-            scale *= zoom / 100;
-        }
-        const fill = zoom >= DEFAULT_ZOOM && original.computedFit === 'fill';
-        const drawWidth = fill ? width * zoom / 100 : source.width * scale;
-        const drawHeight = fill ? height * zoom / 100 : source.height * scale;
         const canvas = document.createElement('canvas');
         canvas.width = Math.max(1, Math.round(width * ratio));
         canvas.height = Math.max(1, Math.round(height * ratio));
@@ -962,69 +947,28 @@ function setRotatedRendering(image, position, original) {
         rotationFrames.set(key, url);
         if (rotationFrames.size > 24) rotationFrames.delete(rotationFrames.keys().next().value);
     }
-    restoreOriginalProperty(image, 'scale', original.scaleValue, original.scalePriority);
-    restoreOriginalProperty(image, 'transform-origin', original.originValue, original.originPriority);
-    restoreOriginalProperty(image, 'clip-path', original.clipValue, original.clipPriority);
-    image.style.setProperty('object-fit', 'none', 'important');
-    image.style.setProperty('object-position', '-100000px -100000px', 'important');
-    image.style.setProperty('background-image', zoomCssUrl(url), 'important');
-    image.style.setProperty('background-size', '100% 100%', 'important');
-    image.style.setProperty('background-position', 'center', 'important');
-    image.style.setProperty('background-repeat', 'no-repeat', 'important');
+    setBackgroundRendering(image, { x: 50, y: 50 }, original, url, '100% 100%');
     return true;
 }
 
-function setImagePosition(image, position) {
+function setImagePosition(image, position, sourceImage = image) {
     rememberOriginalPosition(image);
     const zoom = roundZoom(position.zoom ?? DEFAULT_ZOOM);
-    image.style.setProperty(
-        'object-position',
-        roundPosition(position.x) + '% ' + roundPosition(position.y) + '%',
-        'important',
-    );
     const original = originalObjectPositions.get(image);
-    if (setRotatedRendering(image, position, original)) return;
-    if (zoom < DEFAULT_ZOOM && setZoomOutRendering(image, position, zoom, original)) {
+    const rendering = getAvatarRendering(image, zoom, sourceImage);
+    if (rendering && setRotatedRendering(image, position, original, rendering)) return;
+    if (rendering && (zoom !== DEFAULT_ZOOM || rendering.source.recordId || sourceImage !== image)) {
+        const { source, drawWidth, drawHeight } = rendering;
+        setBackgroundRendering(image, position, original, source.url, `${drawWidth}px ${drawHeight}px`);
         return;
     }
 
-    restoreZoomOutRendering(image, original);
+    restoreImagePosition(image);
     image.style.setProperty(
         'object-position',
         roundPosition(position.x) + '% ' + roundPosition(position.y) + '%',
         'important',
     );
-    if (zoom === DEFAULT_ZOOM) {
-        restoreOriginalProperty(image, 'scale', original.scaleValue, original.scalePriority);
-        restoreOriginalProperty(image, 'transform-origin', original.originValue, original.originPriority);
-        restoreOriginalProperty(image, 'clip-path', original.clipValue, original.clipPriority);
-    } else {
-        // Scale the pixels inside the theme's unchanged frame and mask.
-        const width = image.clientWidth;
-        const height = image.clientHeight;
-        const naturalWidth = image.naturalWidth;
-        const naturalHeight = image.naturalHeight;
-        if (!width || !height || !naturalWidth || !naturalHeight) return;
-        let fitScale = Math.max(width / naturalWidth, height / naturalHeight);
-        if (original.computedFit === 'contain') {
-            fitScale = Math.min(width / naturalWidth, height / naturalHeight);
-        } else if (original.computedFit === 'none') {
-            fitScale = 1;
-        } else if (original.computedFit === 'scale-down') {
-            fitScale = Math.min(1, width / naturalWidth, height / naturalHeight);
-        }
-        const renderedWidth = (original.computedFit === 'fill' ? width : naturalWidth * fitScale) * zoom / 100;
-        const renderedHeight = (original.computedFit === 'fill' ? height : naturalHeight * fitScale) * zoom / 100;
-        restoreOriginalProperty(image, 'scale', original.scaleValue, original.scalePriority);
-        restoreOriginalProperty(image, 'transform-origin', original.originValue, original.originPriority);
-        restoreOriginalProperty(image, 'clip-path', original.clipValue, original.clipPriority);
-        image.style.setProperty('object-fit', 'none', 'important');
-        image.style.setProperty('object-position', '-100000px -100000px', 'important');
-        image.style.setProperty('background-image', zoomCssUrl(image.currentSrc || image.src), 'important');
-        image.style.setProperty('background-size', `${renderedWidth}px ${renderedHeight}px`, 'important');
-        image.style.setProperty('background-position', `${roundPosition(position.x)}% ${roundPosition(position.y)}%`, 'important');
-        image.style.setProperty('background-repeat', 'no-repeat', 'important');
-    }
 }
 
 function applySavedPosition(image) {
@@ -1061,6 +1005,7 @@ function forEachAvatar(callback) {
 
 function applyAllSavedPositions() {
     forEachAvatar(applySavedPosition);
+    queueZoomedAvatars();
 }
 
 function restoreAllPositions() {
@@ -1068,6 +1013,7 @@ function restoreAllPositions() {
         restoreImagePosition(image);
         restoreImageSaturation(image);
     });
+    queueZoomedAvatars();
 }
 
 function applyPositionForKey(key, position) {
@@ -1102,6 +1048,7 @@ function applySavedAdjustmentsForImageKey(key) {
             applySavedPosition(image);
         }
     });
+    queueZoomedAvatars(key);
 }
 
 function parsePositionToken(token, axis) {
@@ -1184,7 +1131,7 @@ function syncAvatarRevision(image) {
         try {
             const url = new URL(source, location.href);
             if (!['http:', 'https:'].includes(url.protocol) || url.origin !== location.origin) return source;
-            url.searchParams.set('t', String(revision));
+            setAvatarUrlRevision(url, revision);
             return url.href;
         } catch { return source; }
     };
@@ -1213,7 +1160,7 @@ function bustVisibleAvatarCache(key) {
         try {
             const url = new URL(image.getAttribute('src') || image.src, location.href);
             if (url.protocol === 'http:' || url.protocol === 'https:') {
-                url.searchParams.set('t', stamp);
+                setAvatarUrlRevision(url, stamp);
                 if (image.getAttribute('src') !== url.href) image.src = url.href;
             }
         } catch {
@@ -1322,7 +1269,7 @@ async function preparePersonaCoverFile(file) {
         // Persona files are forced to 400 x 600 by the backend. Produce a
         // proportional 2:3 cover first so the default 100% view fills its
         // frame without stretching. The uncut source remains in IndexedDB and
-        // is used by setZoomOutRendering below 100%.
+        // is used when applying gallery framing.
         const canvas = document.createElement('canvas');
         canvas.width = 800;
         canvas.height = 1200;
@@ -1960,6 +1907,7 @@ function closeEditor(commit) {
         applySaturationForKey(state.saturationKey, state.draft.saturation);
         saveSettingsDebounced();
         updateSavedCount();
+        queueZoomedAvatars(state.key);
         notify('success', '头像位置、缩放、旋转与饱和度已保存。');
     } else {
         applyPositionForKey(state.key, state.initialSaved);
@@ -1975,33 +1923,11 @@ function closeEditor(commit) {
     flushPendingCycles();
 }
 
-function calculatePreviewOverflow(frame, image, zoom = DEFAULT_ZOOM) {
-    const width = frame.clientWidth;
-    const height = frame.clientHeight;
-    const naturalWidth = image.naturalWidth || width;
-    const naturalHeight = image.naturalHeight || height;
-    const fit = originalObjectPositions.get(image)?.computedFit || getComputedStyle(image).objectFit;
-    let scale = 1;
-    if (fit === 'contain') {
-        scale = Math.min(width / naturalWidth, height / naturalHeight);
-    } else if (fit === 'none') {
-        scale = 1;
-    } else if (fit === 'scale-down') {
-        scale = Math.min(1, Math.min(width / naturalWidth, height / naturalHeight));
-    } else if (fit === 'fill') {
-        const zoomScale = roundZoom(zoom) / 100;
-        return {
-            x: Math.max(0, width * zoomScale - width),
-            y: Math.max(0, height * zoomScale - height),
-        };
-    } else {
-        scale = Math.max(width / naturalWidth, height / naturalHeight);
-    }
-    const zoomScale = roundZoom(zoom) / 100;
-    return {
-        x: Math.max(0, naturalWidth * scale * zoomScale - width),
-        y: Math.max(0, naturalHeight * scale * zoomScale - height),
-    };
+function dragPosition(start, delta, travel, frameSize) {
+    if (Math.abs(travel) <= 0.5) return start;
+    // The percentage runs in the opposite direction when the image is smaller than its frame.
+    const distance = Math.max(Math.abs(travel), frameSize * 0.32);
+    return start - Math.sign(travel) * delta / distance * 100;
 }
 
 function bindEditor() {
@@ -2085,14 +2011,15 @@ function bindEditor() {
             return;
         }
         event.preventDefault();
-        const overflow = calculatePreviewOverflow(frame, preview, editorState.draft.zoom);
+        const rendering = getAvatarRendering(preview, editorState.draft.zoom);
+        if (!rendering) return;
         editorState.drag = {
             pointerId: event.pointerId,
             startClientX: event.clientX,
             startClientY: event.clientY,
             startX: editorState.draft.x,
             startY: editorState.draft.y,
-            overflow,
+            rendering,
         };
         frame.classList.add('stafe-dragging');
         frame.setPointerCapture(event.pointerId);
@@ -2109,11 +2036,10 @@ function bindEditor() {
         const angle = (editorState.draft.rotation || 0) * Math.PI / 180;
         const deltaX = screenDeltaX * Math.cos(angle) + screenDeltaY * Math.sin(angle);
         const deltaY = -screenDeltaX * Math.sin(angle) + screenDeltaY * Math.cos(angle);
-        const denominatorX = Math.max(drag.overflow.x, frame.clientWidth * 0.32);
-        const denominatorY = Math.max(drag.overflow.y, frame.clientHeight * 0.32);
+        const { width, height, drawWidth, drawHeight } = drag.rendering;
         const next = {
-            x: drag.overflow.x > 0.5 ? drag.startX - (deltaX / denominatorX) * 100 : drag.startX,
-            y: drag.overflow.y > 0.5 ? drag.startY - (deltaY / denominatorY) * 100 : drag.startY,
+            x: dragPosition(drag.startX, deltaX, drawWidth - width, width),
+            y: dragPosition(drag.startY, deltaY, drawHeight - height, height),
             zoom: editorState.draft.zoom,
         };
         renderEditorPosition(next);
@@ -2375,15 +2301,46 @@ function bindAvatarGallery() {
     });
 }
 
+function applyZoomedAvatar(image) {
+    const key = getImageKey(image);
+    const settings = getSettings();
+    const position = cleanPosition(settings.positions[getPositionKey(key)]);
+    const saturation = cleanSaturation(settings.saturations[getSaturationKey(image)]);
+    const avatar = position && Array.from(document.querySelectorAll('#chat .mes .avatar img'))
+        .find(candidate => getImageKey(candidate) === key && isAvatarImage(candidate) && candidate.clientWidth && candidate.clientHeight);
+
+    if (avatar) {
+        rememberOriginalPosition(image);
+        image.style.setProperty('aspect-ratio', `${avatar.clientWidth} / ${avatar.clientHeight}`);
+        setImagePosition(image, position, avatar);
+    } else if (originalObjectPositions.has(image)) {
+        const original = originalObjectPositions.get(image);
+        restoreImagePosition(image);
+        restoreOriginalProperty(image, 'aspect-ratio', original.aspectRatioValue, original.aspectRatioPriority);
+    }
+
+    if (saturation !== null) setImageSaturation(image, saturation);
+    else if (originalObjectPositions.has(image)) restoreImageSaturation(image);
+}
+
+function queueZoomedAvatars(key) {
+    document.querySelectorAll(ZOOMED_AVATAR_SELECTOR).forEach(image => {
+        if (!key || getImageKey(image) === key) queueMutationImage(image);
+    });
+}
+
 function queueMutationImage(image) {
-    if (!isAvatarImage(image)) return;
+    if (!image.matches?.(ZOOMED_AVATAR_SELECTOR) && !isAvatarImage(image)) return;
     mutationImages.add(image);
     if (mutationFrame) {
         return;
     }
     mutationFrame = requestAnimationFrame(() => {
         mutationFrame = 0;
-        mutationImages.forEach(applySavedPosition);
+        mutationImages.forEach(image => {
+            if (image.matches(ZOOMED_AVATAR_SELECTOR)) applyZoomedAvatar(image);
+            else applySavedPosition(image);
+        });
         mutationImages.clear();
     });
 }
@@ -2405,7 +2362,7 @@ function observeAvatars() {
                 if (node instanceof HTMLImageElement) {
                     queueMutationImage(node);
                 }
-                node.querySelectorAll?.(AVATAR_SELECTOR).forEach(queueMutationImage);
+                node.querySelectorAll(`${AVATAR_SELECTOR},${ZOOMED_AVATAR_SELECTOR}`).forEach(queueMutationImage);
             });
         }
         if (!document.getElementById('stafe_settings')) {
